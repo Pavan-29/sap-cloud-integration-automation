@@ -22,7 +22,7 @@ class Settings:
     api_base_url: str
 
     @staticmethod
-    def load() -> "Settings":
+    def load() -> Settings:
         load_dotenv()
         missing = [k for k in _REQUIRED_VARS if not os.environ.get(k)]
         if missing:

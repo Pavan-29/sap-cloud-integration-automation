@@ -25,7 +25,8 @@ from __future__ import annotations
 import re
 import xml.etree.ElementTree as ET
 
-from .components import adapters, metadata, steps as step_builders
+from .components import adapters, metadata
+from .components import steps as step_builders
 from .spec import Spec, Step
 
 NS = {
@@ -438,11 +439,15 @@ class IFlowBuilder:
                     insert_at = i + 1
                     break
             for sf_id in incoming.get(node_id, []):
-                e = ET.Element(_q("bpmn2:incoming")); e.text = sf_id
-                el.insert(insert_at, e); insert_at += 1
+                e = ET.Element(_q("bpmn2:incoming"))
+                e.text = sf_id
+                el.insert(insert_at, e)
+                insert_at += 1
             for sf_id in outgoing.get(node_id, []):
-                e = ET.Element(_q("bpmn2:outgoing")); e.text = sf_id
-                el.insert(insert_at, e); insert_at += 1
+                e = ET.Element(_q("bpmn2:outgoing"))
+                e.text = sf_id
+                el.insert(insert_at, e)
+                insert_at += 1
 
             if node_id in self.gateway_defaults:
                 el.set("default", self.gateway_defaults[node_id])

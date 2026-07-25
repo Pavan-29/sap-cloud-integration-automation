@@ -1,0 +1,34 @@
+[project]
+name = "cpi-automation"
+version = "0.1.0"
+description = "Generate, deploy, and monitor SAP Cloud Integration (CPI) flows from declarative YAML specs."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.31",
+    "PyYAML>=6.0",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0", "ruff>=0.6"]
+
+[project.scripts]
+cpi-automate = "cpi_automation.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["cpi_automation*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I", "UP", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

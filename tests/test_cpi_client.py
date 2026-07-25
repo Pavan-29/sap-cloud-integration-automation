@@ -16,18 +16,18 @@ import io
 import json
 import sys
 import threading
-import zipfile
 import xml.etree.ElementTree as ET
+import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import urlparse, unquote
+from urllib.parse import unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pytest
 
 from cpi_automation.config import Settings
-from cpi_automation.cpi_client import CpiClient, CpiApiError
+from cpi_automation.cpi_client import CpiApiError, CpiClient
 
 CSRF_VALUE = "test-csrf-token-abc123"
 
@@ -202,9 +202,9 @@ def mock_api():
 
 
 def _sample_zip() -> bytes:
-    from cpi_automation.spec import Spec
     from cpi_automation.iflow_builder import IFlowBuilder
     from cpi_automation.packager import build_project_zip
+    from cpi_automation.spec import Spec
 
     spec_path = Path(__file__).resolve().parents[1] / "specs" / "example_order_sync.yaml"
     spec = Spec.from_yaml(spec_path)
@@ -236,9 +236,13 @@ def test_ensure_package_is_idempotent(mock_api):
     settings, state = mock_api
     client = CpiClient(settings)
     client.ensure_package("OrderIntegrations", "Order Integrations")
-    posts_after_first = len([r for r in state.requests if r["method"] == "POST" and r["path"].endswith("IntegrationPackages")])
+    posts_after_first = len([
+        r for r in state.requests if r["method"] == "POST" and r["path"].endswith("IntegrationPackages")
+    ])
     client.ensure_package("OrderIntegrations", "Order Integrations")
-    posts_after_second = len([r for r in state.requests if r["method"] == "POST" and r["path"].endswith("IntegrationPackages")])
+    posts_after_second = len([
+        r for r in state.requests if r["method"] == "POST" and r["path"].endswith("IntegrationPackages")
+    ])
     assert posts_after_first == 1
     assert posts_after_second == 1, "existing package must not be re-created"
 
@@ -258,11 +262,17 @@ def test_upsert_uses_post_then_put(mock_api):
     zip_bytes = _sample_zip()
 
     client.upsert_artifact("OrderSync", "Order Sync", "Pkg", zip_bytes)
-    methods = [r["method"] for r in state.requests if "IntegrationDesigntimeArtifacts" in r["path"] and r["method"] in ("POST", "PUT")]
+    methods = [
+        r["method"] for r in state.requests
+        if "IntegrationDesigntimeArtifacts" in r["path"] and r["method"] in ("POST", "PUT")
+    ]
     assert methods == ["POST"], "first upload of a new artifact must POST"
 
     client.upsert_artifact("OrderSync", "Order Sync", "Pkg", zip_bytes)
-    methods = [r["method"] for r in state.requests if "IntegrationDesigntimeArtifacts" in r["path"] and r["method"] in ("POST", "PUT")]
+    methods = [
+        r["method"] for r in state.requests
+        if "IntegrationDesigntimeArtifacts" in r["path"] and r["method"] in ("POST", "PUT")
+    ]
     assert methods == ["POST", "PUT"], "re-upload of existing artifact must PUT"
 
 
@@ -273,7 +283,10 @@ def test_uploaded_content_is_base64_zip_containing_valid_iflw(mock_api):
     client = CpiClient(settings)
     client.upsert_artifact("OrderSync", "Order Sync", "Pkg", _sample_zip())
 
-    post = next(r for r in state.requests if r["method"] == "POST" and r["path"].endswith("IntegrationDesigntimeArtifacts"))
+    post = next(
+        r for r in state.requests
+        if r["method"] == "POST" and r["path"].endswith("IntegrationDesigntimeArtifacts")
+    )
     payload = json.loads(post["body"])
     assert payload["Id"] == "OrderSync"
     assert payload["PackageId"] == "Pkg"

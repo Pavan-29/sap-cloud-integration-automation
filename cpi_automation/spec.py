@@ -65,13 +65,13 @@ class Spec:
     exception_steps: list[Step] = field(default_factory=list)
 
     @staticmethod
-    def from_yaml(path: str | Path) -> "Spec":
+    def from_yaml(path: str | Path) -> Spec:
         path = Path(path)
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
         return Spec.from_dict(raw)
 
     @staticmethod
-    def from_dict(raw: dict) -> "Spec":
+    def from_dict(raw: dict) -> Spec:
         if not isinstance(raw, dict):
             raise SpecError("spec file must contain a YAML mapping at the top level")
 

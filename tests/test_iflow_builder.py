@@ -7,19 +7,19 @@ expected layout) -- not that SAP's runtime accepts it byte-for-byte.
 """
 from __future__ import annotations
 
-import sys
-import zipfile
 import io
+import sys
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pytest
 
-from cpi_automation.spec import Spec, SpecError
-from cpi_automation.iflow_builder import IFlowBuilder, NS
+from cpi_automation.iflow_builder import NS, IFlowBuilder
 from cpi_automation.packager import build_project_zip
+from cpi_automation.spec import Spec, SpecError
 
 SPECS_DIR = Path(__file__).resolve().parents[1] / "specs"
 

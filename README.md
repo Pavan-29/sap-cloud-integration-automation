@@ -1,22 +1,34 @@
 # sap-cloud-integration-automation
 
-Create SAP Cloud Integration (CPI) integration flows from a natural
-language requirement -- without clicking through the Web UI.
+Create, deploy, and monitor SAP Cloud Integration (CPI) flows from a
+natural language requirement -- without clicking through the Web UI.
 
 ## How this works
 
 You describe a requirement in plain language (in this conversation, to
 the agent working in this repo). That gets translated into a small
-declarative YAML spec, which a generator turns into a real BPMN2 `.iflw`
-file plus the project structure Cloud Integration expects, which then
-gets pushed straight into your tenant through SAP's own Integration
-Content API -- the same API the Web UI is built on.
+declarative YAML spec. From there the pipeline is fully deterministic,
+ordinary Python -- no LLM ever touches the generated XML:
 
 ```
-"poll SFTP for orders every 5 min,      specs/order_sync.yaml      OrderSync.iflw + .zip      SAP Cloud
- convert to JSON, POST to our API,  -->  (declarative spec)   -->  (BPMN2 project)       -->  Integration
- email the team if it fails"                                                                  tenant
+"expose an HTTPS endpoint,           specs/xml_to_json_conv.yaml   XmlToJsonConv.iflw + .zip     SAP Cloud
+ convert XML to JSON,            -->  (declarative spec)       -->  (BPMN2 project)          -->  Integration
+ return it to the caller"                                                                          tenant
 ```
+
+1. **spec.py** parses and validates the YAML into typed dataclasses.
+2. **iflow_builder.py** walks the spec and hand-builds the real BPMN2
+   `.iflw` XML (participants, adapter message flows, the step chain,
+   diagram layout) using `xml.etree.ElementTree` -- template logic, not
+   generation.
+3. **packager.py** wraps that XML plus any Groovy scripts into the
+   project zip layout (`META-INF`, `src/main/resources/...`) SAP's
+   Integration Content API expects as `ArtifactContent`.
+4. **cpi_client.py** pushes it to your tenant over plain REST: OAuth2
+   client-credentials for a bearer token, then `IntegrationPackages` /
+   `IntegrationDesigntimeArtifacts` / `DeployIntegrationDesigntimeArtifact`
+   calls against the same OData v2 API SAP's own Web UI is built on
+   (including the CSRF-token fetch/replay writes require).
 
 See [docs/architecture.md](docs/architecture.md) for the full pipeline
 and exactly what's supported today (adapters: HTTPS/SFTP sender,
@@ -42,11 +54,31 @@ python -m cpi_automation.cli deploy specs/example_order_sync.yaml
 python -m cpi_automation.cli deploy specs/example_order_sync.yaml --activate
 ```
 
-Run the test suite (25 tests, no tenant needed):
+Or install it as an editable package (adds a `cpi-automate` console
+script and pulls in dev tools):
 
 ```
-pip install pytest
-pytest tests/ -v
+pip install -e ".[dev]"
+cpi-automate build specs/example_order_sync.yaml
+```
+
+### Monitoring commands (read-only, no confirmation needed)
+
+```
+python -m cpi_automation.cli report [--hours 24] [--status ERROR] [--flow OrderSync]
+python -m cpi_automation.cli certs  [--days 30]
+```
+
+`report` summarizes Message Processing Logs for the last N hours;
+`certs` lists keystore entries expiring soon and exits non-zero when it
+finds any, so it's easy to wire into a cron/CI alert.
+
+### Tests & linting
+
+```
+pip install -e ".[dev]"
+pytest tests/ -v          # 36 tests, no tenant needed
+ruff check .               # style/correctness lint (config in pyproject.toml)
 ```
 
 - `tests/test_iflow_builder.py` -- structural checks on the generated
@@ -83,29 +115,36 @@ one for you.
 
 ```
 cpi_automation/
-  spec.py            declarative spec schema + YAML loader/validator
-  iflow_builder.py    spec -> BPMN2 .iflw XML (the actual iFlow)
-  packager.py          .iflw + resources -> deployable project zip
+  spec.py                declarative spec schema + YAML loader/validator
+  iflow_builder.py        spec -> BPMN2 .iflw XML (the actual iFlow)
+  packager.py             .iflw + resources -> deployable project zip
   components/
-    adapters.py         per-adapter property builders (HTTPS, SFTP, MAIL, OData)
-    steps.py             per-step property builders (Content Modifier, Groovy)
-  config.py / auth.py    .env loading + OAuth2 client-credentials
-  cpi_client.py           Integration Content API wrapper (packages, iFlows, deploy)
-  cli.py                  `build` / `deploy` commands
-specs/                    your integration specs (YAML)
+    adapters.py             per-adapter property builders (HTTPS, SFTP, MAIL, OData)
+    metadata.py              component variant IDs CPI's validator requires
+    steps.py                 per-step property builders (Content Modifier, Groovy)
+  config.py / auth.py     .env loading + OAuth2 client-credentials
+  cpi_client.py           Integration Content API wrapper (packages, iFlows, deploy, monitoring)
+  cli.py                  `build` / `deploy` / `report` / `certs` commands
+specs/                    integration specs (YAML) -- `example_*.yaml` are
+                          runnable templates; others (e.g. xml_to_json_conv.yaml)
+                          are real flows generated for this project
 docs/
   architecture.md          pipeline, coverage, honesty about XML fidelity
   credential_setup.md       how to get a Service Key for the deploy step
-tests/                    structural tests (no live tenant needed)
+tests/                    structural + protocol tests (no live tenant needed)
+pyproject.toml            packaging metadata, ruff + pytest config
+requirements.txt          runtime deps only (for a plain `pip install -r`)
 ```
 
 ## Status
 
-Verified against a live SAP Cloud Integration trial tenant: both
-[specs/example_order_sync.yaml](specs/example_order_sync.yaml) and
-[specs/example_router.yaml](specs/example_router.yaml) were generated
-from spec, pushed via API, and reached runtime status **`STARTED`**,
-with the HTTPS endpoint registered and callable.
+Verified against a live SAP Cloud Integration trial tenant -- generated
+from spec, pushed via API, and reached runtime status **`STARTED`** with
+the HTTPS endpoint registered and callable:
+
+- [specs/example_order_sync.yaml](specs/example_order_sync.yaml) -- HTTPS trigger, Groovy XML->JSON mapping, HTTPS request-reply, exception subprocess
+- [specs/example_router.yaml](specs/example_router.yaml) -- HTTPS trigger, conditional routing to two receivers
+- [specs/xml_to_json_conv.yaml](specs/xml_to_json_conv.yaml) -- HTTPS trigger, generic schema-agnostic XML->JSON conversion returned directly to the caller
 
 Verified building blocks: HTTPS sender, HTTP(S) receiver, Content
 Modifier (headers/properties), Groovy script, Request-Reply, exclusive
