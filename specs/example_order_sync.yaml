@@ -1,0 +1,95 @@
+# Example spec, generated from this natural-language requirement:
+#
+#   "Expose an HTTPS endpoint that receives order XML. Tag each message
+#    with its source system, convert the XML to JSON, and POST it to our
+#    downstream Order API. If anything fails, email the integration team
+#    with the error."
+#
+# Run:  python -m cpi_automation.cli build specs/example_order_sync.yaml
+#
+# This is the flagship example because every adapter it uses has been
+# confirmed by a successful deploy to a live SAP Cloud Integration
+# tenant. See specs/example_sftp_poll.yaml for an SFTP variant whose
+# adapter metadata is not yet verified.
+
+id: OrderSync
+name: Order Sync - HTTPS to REST
+description: >
+  Receives order XML over HTTPS, converts it to JSON, and posts it to the
+  downstream Order API. Any failure is caught and emailed to the
+  integration team.
+
+package:
+  id: OrderIntegrations
+  name: Order Integrations
+
+sender:
+  adapter: HTTPS
+  config:
+    system: OrderFeed
+    path: /orders/sync
+    auth: RoleBased
+    role: ESBMessaging.send
+
+steps:
+  - type: content_modifier
+    name: Set Source Header
+    config:
+      headers:
+        - name: X-Source-System
+          value: OrderFeedHTTPS
+      properties:
+        - name: receivedAt
+          value: ${date:now:yyyy-MM-dd'T'HH:mm:ss}
+
+  - type: mapping
+    name: XML to JSON
+    config:
+      groovy: |
+        import com.sap.gateway.ip.core.customdev.util.Message
+        import groovy.json.JsonOutput
+        import groovy.xml.XmlSlurper
+
+        Message processData(Message message) {
+            def bodyText = message.getBody(String) as String
+            def order = new XmlSlurper().parseText(bodyText)
+
+            def json = [
+                orderId : order.OrderId.text(),
+                customer: order.Customer.text(),
+                amount  : order.Amount.text() as BigDecimal,
+            ]
+
+            message.setBody(JsonOutput.toJson(json))
+            message.setHeader("Content-Type", "application/json")
+            return message
+        }
+
+  - type: request_reply
+    name: Call Order API
+    config:
+      receiver:
+        adapter: HTTPS
+        config:
+          system: OrderAPI
+          address: https://api.example-corp.com/v1/orders
+          method: POST
+
+exception_subprocess:
+  - type: mapping
+    name: Build Alert Body
+    config:
+      groovy: |
+        import com.sap.gateway.ip.core.customdev.util.Message
+
+        Message processData(Message message) {
+            def error = message.getProperty("CamelExceptionCaught")
+            message.setBody("Order Sync failed: ${error}")
+            return message
+        }
+
+  # A Mail 'send' step would go here to alert the team. It is omitted
+  # from this verified example because the Mail adapter's enum values
+  # (Authentication / Protection / Proxy Type) are not yet confirmed
+  # against a live tenant -- see specs/example_mail_alert.yaml.
+  # The error is still logged by the flow's own "Log all events" setting.

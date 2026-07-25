@@ -1,0 +1,58 @@
+# UNVERIFIED EXAMPLE -- does not currently deploy.
+#
+# Demonstrates the `send` step type (Mail is a send-only adapter, so it
+# attaches to an end event rather than a Request-Reply step).
+#
+# Blocked on: CPI validates the Mail adapter's Authentication,
+# Protection and Proxy Type fields against fixed enums whose accepted
+# spellings are not yet known. Both lowercase (plain / starttls) and
+# uppercase (Plain / STARTTLS) were rejected by a live tenant:
+#
+#   Invalid value 'Plain' entered in 'Authentication' field
+#   Invalid value 'STARTTLS' entered in 'Protection' field
+#   Invalid value 'Internet' entered in 'Proxy Type' field
+#
+# To finish this: build a Mail receiver once in the Web UI, export the
+# iFlow, and read the literal values it writes for `auth`, `ssl` and
+# `proxyType`, then set them in components/adapters.py::mail_receiver.
+
+id: MailAlert
+name: Mail Alert Demo
+description: Receives a message over HTTPS and emails it onward.
+
+package:
+  id: OrderIntegrations
+  name: Order Integrations
+
+sender:
+  adapter: HTTPS
+  config:
+    system: AlertTrigger
+    path: /alerts/send
+
+steps:
+  - type: mapping
+    name: Build Alert Body
+    config:
+      groovy: |
+        import com.sap.gateway.ip.core.customdev.util.Message
+
+        Message processData(Message message) {
+            message.setBody("Alert: " + message.getBody(String))
+            return message
+        }
+
+  - type: send
+    name: Send Alert Email
+    config:
+      receiver:
+        adapter: MAIL
+        config:
+          system: AlertMailServer
+          smtp_host: smtp.example-corp.com
+          smtp_port: 587
+          from: cpi-alerts@example-corp.com
+          to: integration-team@example-corp.com
+          subject: "Integration Alert"
+          # auth / encryption / proxy_type intentionally left at defaults
+          # until the correct enum values are known

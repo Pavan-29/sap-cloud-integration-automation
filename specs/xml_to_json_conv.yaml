@@ -1,0 +1,89 @@
+# Generated from this natural-language requirement:
+#
+#   "Create an SAP CPI integration package name 'Claude Creation' and
+#    artifact name 'XML to JSON Conv', exposed as an HTTP API endpoint.
+#    It just converts data format from XML to JSON and returns it back
+#    to the caller."
+#
+# Run:  python -m cpi_automation.cli build  specs/xml_to_json_conv.yaml
+#       python -m cpi_automation.cli deploy specs/xml_to_json_conv.yaml --activate
+#
+# Only verified adapters are used here (HTTPS sender, no receiver call --
+# see docs/architecture.md). The HTTPS sender adapter is inherently
+# synchronous: whatever the last step leaves as the message body is what
+# CPI sends back as the HTTP response, so no request_reply/send step is
+# needed -- the flow just ends after the conversion step.
+
+id: XmlToJsonConv
+name: XML to JSON Conv
+description: >
+  Exposes an HTTPS endpoint that accepts an XML payload in the request
+  body, converts it to an equivalent JSON structure, and returns the
+  JSON as the HTTP response to the calling client.
+
+package:
+  id: ClaudeCreation
+  name: Claude Creation
+
+sender:
+  adapter: HTTPS
+  config:
+    system: XmlToJsonSender
+    path: /xml-to-json
+    auth: RoleBased
+    role: ESBMessaging.send
+
+steps:
+  - type: mapping
+    name: XML to JSON
+    config:
+      groovy: |
+        import com.sap.gateway.ip.core.customdev.util.Message
+        import groovy.json.JsonOutput
+        import groovy.xml.XmlSlurper
+
+        // Generic, schema-agnostic XML -> JSON conversion: walks the
+        // parsed tree and turns attributes into "@name" keys, repeated
+        // sibling elements into JSON arrays, and leaf elements into
+        // plain string values.
+        def nodeToValue(node) {
+            def attrs = node.attributes()
+            def children = node.children()
+
+            if (children.isEmpty()) {
+                if (attrs.isEmpty()) {
+                    return node.text()
+                }
+                def leaf = [:]
+                attrs.each { k, v -> leaf["@${k}"] = v }
+                leaf["#text"] = node.text()
+                return leaf
+            }
+
+            def result = [:]
+            attrs.each { k, v -> result["@${k}"] = v }
+            children.each { child ->
+                def name = child.name()
+                def value = nodeToValue(child)
+                if (result.containsKey(name)) {
+                    if (!(result[name] instanceof List)) {
+                        result[name] = [result[name]]
+                    }
+                    result[name] << value
+                } else {
+                    result[name] = value
+                }
+            }
+            return result
+        }
+
+        Message processData(Message message) {
+            def bodyText = message.getBody(String) as String
+            def root = new XmlSlurper().parseText(bodyText)
+
+            def json = [(root.name()): nodeToValue(root)]
+
+            message.setBody(JsonOutput.toJson(json))
+            message.setHeader("Content-Type", "application/json")
+            return message
+        }

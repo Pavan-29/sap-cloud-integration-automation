@@ -1,0 +1,74 @@
+# UNVERIFIED EXAMPLE -- adapter metadata not confirmed by a live deploy.
+#
+# The original natural-language requirement this project started from:
+#
+#   "Poll an SFTP folder for order XML files every 5 minutes, tag each
+#    message with its source system, convert the XML to JSON, and POST it
+#    to our downstream Order API."
+#
+# The SFTP sender's component version and property names in
+# components/adapters.py::sftp_sender follow the same shape as the
+# verified adapters but were never confirmed against a tenant. A live
+# deploy previously reported:
+#
+#   This component SFTP with version 1.0 is not supported in Cloud
+#   Integration profile
+#
+# which the metadata rework may or may not have fully resolved for SFTP.
+# Verify before relying on it. specs/example_order_sync.yaml is the
+# HTTPS-triggered equivalent that is confirmed working.
+
+id: SftpOrderPoll
+name: Order Poll - SFTP to REST
+description: Polls an SFTP folder for order XML and posts it to the Order API.
+
+package:
+  id: OrderIntegrations
+  name: Order Integrations
+
+sender:
+  adapter: SFTP
+  config:
+    system: OrderFeedSFTP
+    host: sftp.example-corp.com
+    port: 22
+    directory: /outbound/orders
+    file_name: "*.xml"
+    credential_name: SFTP_OrderFeed
+    polling_interval_seconds: 300
+
+steps:
+  - type: content_modifier
+    name: Set Source Header
+    config:
+      headers:
+        - name: X-Source-System
+          value: OrderFeedSFTP
+
+  - type: mapping
+    name: XML to JSON
+    config:
+      groovy: |
+        import com.sap.gateway.ip.core.customdev.util.Message
+        import groovy.json.JsonOutput
+        import groovy.xml.XmlSlurper
+
+        Message processData(Message message) {
+            def order = new XmlSlurper().parseText(message.getBody(String) as String)
+            message.setBody(JsonOutput.toJson([
+                orderId : order.OrderId.text(),
+                customer: order.Customer.text(),
+            ]))
+            message.setHeader("Content-Type", "application/json")
+            return message
+        }
+
+  - type: request_reply
+    name: Call Order API
+    config:
+      receiver:
+        adapter: HTTPS
+        config:
+          system: OrderAPI
+          address: https://api.example-corp.com/v1/orders
+          method: POST

@@ -1,0 +1,51 @@
+# Example spec demonstrating a router step, generated from:
+#
+#   "Receive an inbound HTTP request. If the header OrderType is
+#    'domestic', call the domestic fulfilment API; otherwise call the
+#    international fulfilment API."
+#
+# Run:  python -m cpi_automation.cli build specs/example_router.yaml
+
+id: OrderRouter
+name: Order Fulfilment Router
+description: Routes inbound orders to a domestic or international fulfilment API based on header OrderType.
+
+package:
+  id: OrderIntegrations
+  name: Order Integrations
+
+sender:
+  adapter: HTTPS
+  config:
+    path: /orders/route
+    auth: RoleBased
+
+steps:
+  - type: router
+    name: Route by OrderType
+    config:
+      branches:
+        - name: Domestic
+          condition: "${header.OrderType} = 'domestic'"
+          steps:
+            - type: request_reply
+              name: Call Domestic API
+              config:
+                receiver:
+                  adapter: HTTPS
+                  config:
+                    address: https://api.example-corp.com/v1/fulfilment/domestic
+                    method: POST
+                    credential_name: FulfilmentAPI_Basic
+        - name: International
+          default: true
+          steps:
+            - type: request_reply
+              name: Call International API
+              config:
+                receiver:
+                  adapter: HTTPS
+                  config:
+                    address: https://api.example-corp.com/v1/fulfilment/international
+                    method: POST
+                    credential_name: FulfilmentAPI_Basic
