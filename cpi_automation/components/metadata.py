@@ -14,6 +14,8 @@ single place to bump.
 """
 from __future__ import annotations
 
+import difflib
+
 # -- flow steps ------------------------------------------------------
 IFLOW_CONFIG = ("1.1", "ctype::IFlowVariant/cname::IFlowConfiguration/version::1.1.15")
 INTEGRATION_PROCESS = ("1.1", "ctype::FlowElementVariant/cname::IntegrationProcess/version::1.1.3")
@@ -26,6 +28,30 @@ EXCLUSIVE_GATEWAY = ("1.1", "ctype::FlowstepVariant/cname::ExclusiveGateway/vers
 GATEWAY_ROUTE = ("1.0", "ctype::FlowstepVariant/cname::GatewayRoute/version::1.0.0")
 ERROR_SUBPROCESS = ("1.0", "ctype::FlowstepVariant/cname::ErrorEventSubProcessTemplate/version::1.0.2")
 ERROR_START_EVENT = (None, "ctype::FlowstepVariant/cname::ErrorStartEvent")
+
+
+def check_known_keys(config: dict, known: set[str], ctx: str) -> None:
+    """Reject an unrecognized config key instead of silently ignoring it.
+
+    Every adapter/step config accepts 'extra_properties' as an escape
+    hatch for a property this toolkit doesn't model yet, so callers
+    should include it in `known`. Anything else unrecognized is almost
+    always a YAML typo (e.g. 'heder' for 'headers') -- catching it here,
+    at build time, is much cheaper than a confusing silent no-op that
+    only shows up once the flow is deployed and the field turns out
+    empty.
+    """
+    unexpected = set(config) - known
+    if not unexpected:
+        return
+    parts = []
+    for key in sorted(str(k) for k in unexpected):
+        close = difflib.get_close_matches(key, [str(k) for k in known], n=1)
+        parts.append(f"'{key}'" + (f" (did you mean '{close[0]}'?)" if close else ""))
+    raise ValueError(
+        f"{ctx}: unexpected config key(s): {', '.join(parts)}. "
+        f"Recognized keys: {', '.join(sorted(str(k) for k in known))}."
+    )
 
 
 def step_props(variant: tuple[str | None, str], **extra) -> dict:

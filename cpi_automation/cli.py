@@ -1,10 +1,11 @@
 """
 Command-line entry point.
 
-    python -m cpi_automation.cli build    specs/order_sync.yaml [--out out/]
-    python -m cpi_automation.cli deploy   specs/order_sync.yaml [--activate]
-    python -m cpi_automation.cli report   [--hours 24] [--status ERROR] [--flow OrderSync]
-    python -m cpi_automation.cli certs    [--days 30]
+    python -m cpi_automation.cli build        specs/order_sync.yaml [--out out/]
+    python -m cpi_automation.cli deploy       specs/order_sync.yaml [--activate]
+    python -m cpi_automation.cli report       [--hours 24] [--status ERROR] [--flow OrderSync]
+    python -m cpi_automation.cli certs        [--days 30]
+    python -m cpi_automation.cli capabilities
 
 `build` only generates the project zip locally -- no tenant credentials
 needed, safe to run anytime to sanity-check a spec.
@@ -12,6 +13,9 @@ needed, safe to run anytime to sanity-check a spec.
 the Integration Content API, and with --activate also starts it running.
 `report` and `certs` are read-only monitoring commands -- safe to run at
 any time, no confirmation needed.
+`capabilities` lists supported adapters/step types and their verification
+status -- also no credentials needed, reads straight from the builder's
+own registries so it can't drift from what the code actually does.
 """
 from __future__ import annotations
 
@@ -20,13 +24,24 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .iflow_builder import IFlowBuilder
+import requests
+import yaml
+
+from .iflow_builder import SUPPORTED_STEP_TYPES, IFlowBuilder
 from .packager import build_project_zip
 from .spec import Spec, SpecError
 
 
 def _generate(spec_path: str) -> tuple[Spec, bytes]:
     spec = Spec.from_yaml(spec_path)
+    if spec.sender is None:
+        print(
+            "warning: this spec has no 'sender' adapter, so the flow has nothing to trigger "
+            "it -- it will build and can deploy, but nothing will ever invoke it. This is "
+            "usually a mistake unless the flow is meant to be called as a subprocess from "
+            "another integration flow. Supported triggers today: HTTPS, SFTP (poll).",
+            file=sys.stderr,
+        )
     xml, resources = IFlowBuilder(spec).build()
     zip_bytes = build_project_zip(spec, xml, resources)
     return spec, zip_bytes
@@ -118,6 +133,35 @@ def cmd_certs(args: argparse.Namespace) -> int:
     return 1  # non-zero so this is easy to wire into a CI/cron alert
 
 
+def cmd_capabilities(args: argparse.Namespace) -> int:
+    """What this toolkit actually supports right now, read live from the
+    same registries the builder uses -- so it can't drift out of sync
+    with the code the way prose documentation can."""
+    from .components import adapters
+
+    print("Sender adapters (spec.sender.adapter):")
+    for name, verified in adapters.supported_senders().items():
+        status = "verified against a live deploy" if verified else "generates; NOT verified against a live deploy"
+        print(f"  {name:<8} {status}")
+
+    print("\nReceiver adapters (request_reply/send -> config.receiver.adapter):")
+    for name, verified in adapters.supported_receivers().items():
+        status = "verified against a live deploy" if verified else "generates; NOT verified against a live deploy"
+        print(f"  {name:<8} {status}")
+
+    print("\nStep types (spec.steps[].type):")
+    for name, note in SUPPORTED_STEP_TYPES:
+        print(f"  {name:<24} {note}")
+
+    print(
+        "\nAny adapter or step's config also accepts 'extra_properties: {key: value}' -- a "
+        "passthrough escape hatch for a property this toolkit doesn't model yet (e.g. one read "
+        "from a real SAP-exported .iflw). Any other unrecognized config key is rejected at build "
+        "time as a likely typo, rather than silently ignored."
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="cpi-automate")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -135,7 +179,12 @@ def main(argv: list[str] | None = None) -> int:
 
     p_report = sub.add_parser("report", help="Message processing activity in the last N hours (read-only)")
     p_report.add_argument("--hours", type=int, default=24)
-    p_report.add_argument("--status", choices=["COMPLETED", "FAILED", "ERROR", "PROCESSING", "RETRY"])
+    p_report.add_argument(
+        "--status",
+        help="Filter by Message Processing Log status, e.g. COMPLETED, FAILED, PROCESSING, RETRY, ESCALATED. "
+        "Not validated client-side -- this tenant's full set of status values isn't confirmed, so any "
+        "string is passed through as-is rather than rejecting one that turns out to be valid.",
+    )
     p_report.add_argument("--flow", help="Filter to one integration flow name")
     p_report.add_argument("--limit", type=int, default=20)
     p_report.set_defaults(func=cmd_report)
@@ -144,10 +193,22 @@ def main(argv: list[str] | None = None) -> int:
     p_certs.add_argument("--days", type=int, default=30)
     p_certs.set_defaults(func=cmd_certs)
 
+    p_caps = sub.add_parser(
+        "capabilities", help="List supported adapters/step types and their verification status (no credentials needed)"
+    )
+    p_caps.set_defaults(func=cmd_capabilities)
+
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except (SpecError, ValueError) as e:
+    except (
+        SpecError,       # spec YAML is structurally invalid
+        ValueError,       # builder-level rejection (bad step ordering, unsupported adapter, ...)
+        RuntimeError,     # missing .env config, or CpiApiError (a RuntimeError subclass) from a rejected tenant call
+        OSError,          # spec file not found / unreadable
+        yaml.YAMLError,   # malformed YAML syntax
+        requests.exceptions.RequestException,  # network/DNS/timeout talking to the tenant
+    ) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
 

@@ -9,6 +9,7 @@ deployable Integration Designtime Artifact project.
 """
 from __future__ import annotations
 
+import difflib
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,6 +37,28 @@ def _valid_id(value: str, ctx: str) -> str:
             "(must start with a letter, then letters/digits/underscore only)"
         )
     return value
+
+
+def _check_known_keys(d: dict, known: set[str], ctx: str) -> None:
+    """Reject unrecognized keys instead of silently ignoring them.
+
+    A YAML typo (e.g. 'sneder' for 'sender', 'heder' for 'headers') would
+    otherwise parse fine and just produce a flow that's quietly missing
+    whatever that key was supposed to configure -- a plausible-looking
+    artifact that's wrong, which is exactly the failure mode worth
+    refusing outright rather than guessing past.
+    """
+    unexpected = set(d) - known
+    if not unexpected:
+        return
+    parts = []
+    for key in sorted(str(k) for k in unexpected):
+        close = difflib.get_close_matches(key, [str(k) for k in known], n=1)
+        parts.append(f"'{key}'" + (f" (did you mean '{close[0]}'?)" if close else ""))
+    raise SpecError(
+        f"{ctx}: unexpected key(s): {', '.join(parts)}. "
+        f"Recognized keys: {', '.join(sorted(str(k) for k in known))}."
+    )
 
 
 @dataclass
@@ -74,6 +97,9 @@ class Spec:
     def from_dict(raw: dict) -> Spec:
         if not isinstance(raw, dict):
             raise SpecError("spec file must contain a YAML mapping at the top level")
+        _check_known_keys(
+            raw, {"id", "name", "description", "package", "sender", "steps", "exception_subprocess"}, "spec"
+        )
 
         flow_id = _valid_id(str(_require(raw, "id", "spec")), "spec.id")
         name = str(_require(raw, "name", "spec"))
@@ -81,12 +107,14 @@ class Spec:
         pkg = raw.get("package")
         if not isinstance(pkg, dict):
             raise SpecError("spec.package: required section (id, name) is missing")
+        _check_known_keys(pkg, {"id", "name"}, "spec.package")
         package_id = _valid_id(str(_require(pkg, "id", "spec.package")), "spec.package.id")
         package_name = str(_require(pkg, "name", "spec.package"))
 
         sender_raw = raw.get("sender")
         sender = None
         if sender_raw:
+            _check_known_keys(sender_raw, {"adapter", "config"}, "spec.sender")
             adapter = str(_require(sender_raw, "adapter", "spec.sender")).upper()
             sender = Endpoint(adapter=adapter, config=sender_raw.get("config", {}) or {})
 
@@ -114,6 +142,7 @@ class Spec:
 def _parse_step(raw: dict, index: int, ctx: str) -> Step:
     if not isinstance(raw, dict):
         raise SpecError(f"{ctx}[{index}]: each step must be a mapping")
+    _check_known_keys(raw, {"type", "name", "config"}, f"{ctx}[{index}]")
     step_type = str(_require(raw, "type", f"{ctx}[{index}]")).lower()
     name = str(raw.get("name", f"{step_type}_{index + 1}"))
     config = dict(raw.get("config", {}) or {})
@@ -125,6 +154,7 @@ def _parse_step(raw: dict, index: int, ctx: str) -> Step:
         for bi, branch in enumerate(config.get("branches") or []):
             if not isinstance(branch, dict):
                 raise SpecError(f"{ctx}[{index}].branches[{bi}]: each branch must be a mapping")
+            _check_known_keys(branch, {"name", "condition", "default", "steps"}, f"{ctx}[{index}].branches[{bi}]")
             branch = dict(branch)
             branch["steps"] = [
                 _parse_step(s, si, f"{ctx}[{index}].branches[{bi}].steps")

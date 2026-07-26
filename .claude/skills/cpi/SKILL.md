@@ -62,7 +62,7 @@ sender:                          # optional; omit for a flow with no trigger ada
   config: {system: <NoSpaces>, path: /some/path, auth: RoleBased}
 
 steps:
-  - type: content_modifier       # sets body OR headers/properties -- see adapters.py docstring
+  - type: content_modifier       # sets headers/properties (not body -- see adapters.py docstring)
   - type: groovy_script | mapping   # config.groovy: inline script text
   - type: request_reply          # calls a receiver adapter, waits for response
     config: {receiver: {adapter: HTTPS, config: {address: ..., method: POST}}}
@@ -71,13 +71,18 @@ steps:
   - type: router                 # MUST be the last step in its list
     config:
       branches:
-        - {name: X, condition: "${header.Foo} = 'bar'", steps: [...]}
-        - {name: Y, default: true, steps: [...]}
+        - {name: X, condition: "${header.Foo} = 'bar'", steps: [...]}   # a branch may end in `send` too
+        - {name: Y, default: true, steps: [...]}   # branches cannot nest another router
 
 exception_subprocess:            # optional global error handler
   - type: mapping                # build an alert body from ${property.CamelExceptionCaught}
   - type: send                   # MAIL is unverified -- see §4 before promising this works
 ```
+
+Run `python -m cpi_automation.cli capabilities` any time for the live,
+authoritative list of supported adapters/step types and their
+verification status — it reads straight from the same registries the
+builder uses, so it can't go stale the way this doc can.
 
 **Verified adapters** (reached `STARTED` on a live tenant):
 HTTPS sender, HTTP/HTTPS receiver.
@@ -85,6 +90,18 @@ HTTPS sender, HTTP/HTTPS receiver.
 enums are unconfirmed): SFTP sender, MAIL receiver. If a requirement
 needs one of these, tell the user up front it may take one extra
 deploy-diagnose cycle, per §4.
+
+**Unrecognized config keys are rejected at build time**, not silently
+ignored — a typo like `heder:` for `headers:` fails immediately with a
+"did you mean" suggestion rather than producing a flow that's quietly
+missing that field. If a real requirement needs a property this DSL
+doesn't model yet (something you've confirmed via `$metadata` or a real
+exported `.iflw`, per §4), don't guess new code for it first — every
+adapter and step config accepts an `extra_properties: {key: value}`
+passthrough that merges straight into that component's `ifl:property`
+set, applied last so it can also override a computed default. Reach for
+new code in `components/adapters.py` / `components/steps.py` only once
+the same property is needed repeatedly.
 
 ## 3. Build → deploy → verify
 
@@ -146,13 +163,19 @@ deploy cycle. Instead: pull the tenant's own ground truth.
 ## 5. Monitoring (read-only, no confirmation needed)
 
 ```
-python -m cpi_automation.cli report [--hours 24] [--status ERROR] [--flow <id>] [--limit 20]
+python -m cpi_automation.cli report [--hours 24] [--status ESCALATED] [--flow <id>] [--limit 20]
 python -m cpi_automation.cli certs  [--days 30]
+python -m cpi_automation.cli capabilities
 ```
 
-Both are safe to run any time — they only GET data, never confirm
-before running them the way you would `--activate`. `certs` exits 1 when
-it finds anything (useful for a scheduled check), 0 when clear.
+All three are safe to run any time — they only GET data (or, for
+`capabilities`, read static registries), never confirm before running
+them the way you would `--activate`. `certs` exits 1 when it finds
+anything (useful for a scheduled check), 0 when clear. `--status` isn't
+validated client-side — this tenant's full set of Message Processing Log
+status values was never enumerated against a live tenant, so pass
+whatever the user asks for (COMPLETED, FAILED, PROCESSING, RETRY,
+ESCALATED, ...) rather than assuming only a fixed short list is valid.
 
 **Trace / debug log level is not available.** This tenant's own
 `$metadata` was checked for a settable log-level property or relevant
@@ -168,10 +191,18 @@ left on.
 The architecture is deliberately layered so new capability doesn't
 require new plumbing:
 
+- **A one-off property on an existing adapter/step** → don't touch code
+  at all — use the `extra_properties` escape hatch described in §2.
 - **New adapter** → add a property-builder function in
   `components/adapters.py`, using ground truth per §4, not invention.
+  Give it its own recognized-keys set (`metadata.check_known_keys(...)`,
+  including `_COMMON_KEYS` and `extra_properties`) and register it in
+  `_SENDER_BUILDERS`/`_RECEIVER_BUILDERS` and `VERIFIED_SENDERS`/
+  `VERIFIED_RECEIVERS` — `capabilities` and this doc both read from those,
+  so registering it there is what keeps them accurate for free.
 - **New step type** → add a branch in
-  `iflow_builder.py::_build_activity_node`.
+  `iflow_builder.py::_build_activity_node`, plus an entry in
+  `SUPPORTED_STEP_TYPES` (same file) for the same reason.
 - **New read-only CPI capability** (e.g. a different monitoring entity)
   → add a method to `CpiClient`, verify it against the live tenant
   exactly like `get_message_processing_logs`/`get_expiring_certificates`
