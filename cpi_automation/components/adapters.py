@@ -12,7 +12,12 @@ confirmed against a live deploy.
 """
 from __future__ import annotations
 
-from .metadata import adapter_props
+from .metadata import adapter_props, check_known_keys
+
+# Every adapter config also accepts 'system' (consumed by the caller to
+# name the participant, not by the builder function itself) and
+# 'extra_properties' (a passthrough escape hatch -- see each function).
+_COMMON_KEYS = {"system", "extra_properties"}
 
 
 def https_sender(config: dict, *, name: str, system: str) -> dict:
@@ -21,10 +26,13 @@ def https_sender(config: dict, *, name: str, system: str) -> dict:
     Note CPI calls the endpoint path `urlPath`, not `address`, and it must
     begin with '/'.
     """
+    check_known_keys(
+        config, {"path", "auth", "role", "csrf_protection", "max_body_size_mb"} | _COMMON_KEYS, "sender (HTTPS)"
+    )
     path = config.get("path", "/endpoint")
     if not path.startswith("/"):
         path = "/" + path
-    return adapter_props(
+    props = adapter_props(
         component_type="HTTPS",
         adapter_cname="sap:HTTPS",
         transport="HTTPS",
@@ -41,17 +49,30 @@ def https_sender(config: dict, *, name: str, system: str) -> dict:
         maximumBodySize=str(config.get("max_body_size_mb", 40)),
         clientCertificates="",
     )
+    # Escape hatch: a property this toolkit doesn't model yet (e.g. one
+    # discovered by reading a real SAP-exported .iflw) can be set directly
+    # without a code change. Applied last so it can override a default.
+    props.update(config.get("extra_properties") or {})
+    return props
 
 
 def sftp_sender(config: dict, *, name: str, system: str) -> dict:
     """SFTP sender (polling). UNVERIFIED -- shape follows the verified
     adapters but the version/property set has not been confirmed by a
     live deploy. Expect to adjust after first use."""
+    check_known_keys(
+        config,
+        {
+            "polling_interval_seconds", "cron", "host", "port", "directory", "file_name",
+            "credential_name", "use_key", "processing_mode",
+        } | _COMMON_KEYS,
+        "sender (SFTP)",
+    )
     interval = int(config.get("polling_interval_seconds", 300))
     cron = config.get("cron") or (
         f"0/{interval} * * * * ?" if interval < 60 else f"0 0/{max(1, interval // 60)} * * * ?"
     )
-    return adapter_props(
+    props = adapter_props(
         component_type="SFTP",
         adapter_cname="sap:SFTP",
         transport="SFTP",
@@ -71,6 +92,8 @@ def sftp_sender(config: dict, *, name: str, system: str) -> dict:
         cronExpression=cron,
         scheduleKey="cron",
     )
+    props.update(config.get("extra_properties") or {})
+    return props
 
 
 def http_receiver(config: dict, *, name: str, system: str) -> dict:
@@ -79,9 +102,12 @@ def http_receiver(config: dict, *, name: str, system: str) -> dict:
     CPI's receiver-side component is named HTTP (not HTTPS); the target
     URL simply uses an https:// scheme.
     """
+    check_known_keys(
+        config, {"address", "credential_name", "method", "timeout_ms", "proxy_type"} | _COMMON_KEYS, "receiver (HTTP)"
+    )
     address = config.get("address", "")
     credential = config.get("credential_name", "")
-    return adapter_props(
+    props = adapter_props(
         component_type="HTTP",
         adapter_cname="sap:HTTP",
         transport="HTTP",
@@ -105,6 +131,8 @@ def http_receiver(config: dict, *, name: str, system: str) -> dict:
         locationID="",
         methodSourceExpression="",
     )
+    props.update(config.get("extra_properties") or {})
+    return props
 
 
 def mail_receiver(config: dict, *, name: str, system: str) -> dict:
@@ -112,9 +140,17 @@ def mail_receiver(config: dict, *, name: str, system: str) -> dict:
 
     Uses its own component namespace/archive rather than the `sap` one.
     """
+    check_known_keys(
+        config,
+        {
+            "smtp_host", "smtp_port", "auth", "encryption", "credential_name", "from", "to", "cc", "bcc",
+            "subject", "body", "content_type", "timeout_ms", "proxy_type",
+        } | _COMMON_KEYS,
+        "receiver (MAIL)",
+    )
     host = config.get("smtp_host", "")
     port = config.get("smtp_port", 587)
-    return adapter_props(
+    props = adapter_props(
         component_type="Mail",
         adapter_cname="sap:Mail",
         transport="SMTP",
@@ -156,6 +192,8 @@ def mail_receiver(config: dict, *, name: str, system: str) -> dict:
         attachments="",
         locationId="",
     )
+    props.update(config.get("extra_properties") or {})
+    return props
 
 
 _SENDER_BUILDERS = {"HTTPS": https_sender, "SFTP": sftp_sender}
@@ -166,7 +204,21 @@ _RECEIVER_BUILDERS = {
 }
 
 VERIFIED_SENDERS = {"HTTPS"}
-VERIFIED_RECEIVERS = {"HTTPS", "HTTP", "MAIL"}
+# MAIL generates correctly-structured XML but is NOT verified: CPI rejects
+# its Authentication/Protection/Proxy Type enum spellings on a live deploy
+# (see mail_receiver's docstring and specs/example_mail_alert.yaml).
+VERIFIED_RECEIVERS = {"HTTPS", "HTTP"}
+
+
+def supported_senders() -> dict[str, bool]:
+    """Sender adapter name -> whether it's verified against a live deploy.
+    Single source of truth for the CLI's `capabilities` command."""
+    return {name: name in VERIFIED_SENDERS for name in sorted(_SENDER_BUILDERS)}
+
+
+def supported_receivers() -> dict[str, bool]:
+    """Receiver adapter name -> whether it's verified against a live deploy."""
+    return {name: name in VERIFIED_RECEIVERS for name in sorted(_RECEIVER_BUILDERS)}
 
 
 def build_sender(adapter: str, config: dict, *, name: str, system: str) -> dict:

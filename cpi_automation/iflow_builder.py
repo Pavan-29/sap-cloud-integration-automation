@@ -52,6 +52,21 @@ def _system_name(raw: str) -> str:
     return cleaned or "System"
 
 
+# Kept next to the dispatch logic that implements them (_build_activity_node,
+# _process_step_list, _add_router, _add_exception_subprocess) so the CLI's
+# `capabilities` command can print this without a second, driftable copy.
+SUPPORTED_STEP_TYPES: tuple[tuple[str, str], ...] = (
+    ("content_modifier", "Sets message headers and/or exchange properties (not body -- use groovy_script)."),
+    ("groovy_script / mapping", "Inline Groovy via com.sap.gateway.ip.core.customdev.util.Message."),
+    ("request_reply", "Calls a receiver adapter and waits for the response."),
+    ("router", "Exclusive gateway with named branches; a branch may end in a 'send' step, "
+               "but branches cannot nest another router."),
+    ("send", "Fire-and-forget to a send-only adapter (e.g. MAIL); must be the last step in its list "
+             "(top level, a router branch, or the exception subprocess)."),
+    ("exception_subprocess", "Top-level spec key, not a step type -- a global error handler subprocess."),
+)
+
+
 COLLABORATION_PROPS = metadata.step_props(
     metadata.IFLOW_CONFIG,
     namespaceMapping="",
@@ -98,6 +113,7 @@ class IFlowBuilder:
         self._sf_container: ET.Element | None = None
         self.sf_owner: dict[str, ET.Element | None] = {}
         self._used_systems: set[str] = set()
+        self._used_resource_names: set[str] = set()
 
         self._x = self.START_X
 
@@ -112,6 +128,26 @@ class IFlowBuilder:
                 i += 1
             name = f"{name}_{i}"
         self._used_systems.add(name)
+        return name
+
+    def _unique_resource_name(self, base: str) -> str:
+        """Groovy resource filenames are derived from the step name, so two
+        steps sharing a name (e.g. identically-named steps in different
+        router branches, or a name reused between the main flow and the
+        exception subprocess) would otherwise collide on the same zip
+        entry -- the second script's content silently overwrites the
+        first's, and both call activities end up running whichever script
+        wrote last, even though the generated XML is well-formed and both
+        `script` properties still resolve. Suffix on collision instead."""
+        stem, dot, ext = base.rpartition(".")
+        stem, ext = (stem, ext) if dot else (base, "")
+        name = base
+        if name in self._used_resource_names:
+            i = 2
+            while (candidate := f"{stem}_{i}{'.' + ext if ext else ''}") in self._used_resource_names:
+                i += 1
+            name = candidate
+        self._used_resource_names.add(name)
         return name
 
     # -- helpers ------------------------------------------------------
@@ -189,7 +225,9 @@ class IFlowBuilder:
             "name": self.spec.sender.adapter, "props": props,
         })
 
-    def _add_end_event(self, incoming_id: str, *, x: float | None = None, y: float | None = None) -> str:
+    def _add_end_event(self, incoming_id: str, *, x: float | None = None, y: float | None = None,
+                        name: str | None = None, condition: str | None = None,
+                        is_default: bool = False) -> str:
         node_id = self._next_id("EndEvent")
         el = ET.Element(_q("bpmn2:endEvent"), {"id": node_id, "name": "End"})
         self._extension(el, metadata.step_props(metadata.MESSAGE_END_EVENT))
@@ -197,7 +235,7 @@ class IFlowBuilder:
         px = self._x if x is None else x
         py = (self.LANE_Y + 14) if y is None else y
         self._place(node_id, el, (px, py, 32, 32))
-        self._connect(incoming_id, node_id)
+        self._connect(incoming_id, node_id, name=name, condition=condition, is_default=is_default)
         if x is None:
             self._x += self.STEP_DX
         return node_id
@@ -236,9 +274,12 @@ class IFlowBuilder:
             script = step.config.get("groovy")
             if not script:
                 raise ValueError(f"step '{step.name}' ({step.type}): config.groovy inline script text is required")
-            filename = re.sub(r"[^A-Za-z0-9_]+", "_", step.name.strip()) + ".groovy"
+            base_filename = re.sub(r"[^A-Za-z0-9_]+", "_", step.name.strip()) + ".groovy"
+            filename = self._unique_resource_name(base_filename)
             self.resources[filename] = script
-            props, tag, prefix = step_builders.groovy_script(filename), "bpmn2:callActivity", "CallActivity"
+            props, tag, prefix = (
+                step_builders.groovy_script(filename, step.config), "bpmn2:callActivity", "CallActivity",
+            )
         elif step.type == "request_reply":
             return self._build_request_reply(step)
         else:
@@ -257,7 +298,7 @@ class IFlowBuilder:
 
         node_id = self._next_id("ServiceTask")
         el = ET.Element(_q("bpmn2:serviceTask"), {"id": node_id, "name": step.name})
-        self._extension(el, step_builders.external_call())
+        self._extension(el, step_builders.external_call(step.config))
         self.shapes[node_id] = (self._x, self.LANE_Y, self.NODE_W, self.NODE_H)
 
         rcfg = receiver.get("config", {}) or {}
@@ -277,27 +318,24 @@ class IFlowBuilder:
         })
         return node_id, el
 
-    def _add_send(self, step: Step, incoming_id: str) -> None:
-        """Fire-and-forget send to a receiver (e.g. Mail).
-
-        Send-only adapters cannot sit on a Request-Reply -- CPI reports
-        "<name> is not supported for the adapter". They attach to the
-        end event instead, which is also what SAP's own editor produces.
-        """
-        receiver = step.config.get("receiver")
+    def _attach_receiver_to_end(self, end_id: str, receiver: dict | None, step_name: str, *,
+                                 shape: tuple[float, float, float, float]) -> None:
+        """Attach a receiver-only message flow (e.g. Mail) from an end event
+        that already exists. Shared by top-level `send` steps, `send`
+        steps that terminate a router branch, and the exception
+        subprocess's `send` -- one place that builds the participant +
+        message flow so the three call sites can't drift apart."""
         if not receiver or "adapter" not in receiver:
-            raise ValueError(f"step '{step.name}' (send): config.receiver.adapter is required")
-
-        end_id = self._add_end_event(incoming_id)
+            raise ValueError(f"step '{step_name}' (send): config.receiver.adapter is required")
         rcfg = receiver.get("config", {}) or {}
-        system = self._unique_system(rcfg.get("system") or f"{receiver['adapter']}_{step.name}")
+        system = self._unique_system(rcfg.get("system") or f"{receiver['adapter']}_{step_name}")
 
         participant_id = self._next_id("Participant")
         self.participants.append({
             "id": participant_id, "type": "EndpointRecevier", "name": system,
             "props": {"ifl:type": "EndpointRecevier"},
         })
-        self.shapes[participant_id] = (self._x, self.LANE_Y + 200, 100, 140)
+        self.shapes[participant_id] = shape
 
         mf_id = self._next_id("MessageFlow")
         props = adapters.build_receiver(receiver["adapter"], rcfg, name=system, system=system)
@@ -305,6 +343,19 @@ class IFlowBuilder:
             "id": mf_id, "source": end_id, "target": participant_id,
             "name": receiver["adapter"], "props": props,
         })
+
+    def _add_send(self, step: Step, incoming_id: str) -> None:
+        """Fire-and-forget send to a receiver (e.g. Mail).
+
+        Send-only adapters cannot sit on a Request-Reply -- CPI reports
+        "<name> is not supported for the adapter". They attach to the
+        end event instead, which is also what SAP's own editor produces.
+        """
+        end_id = self._add_end_event(incoming_id)
+        self._attach_receiver_to_end(
+            end_id, step.config.get("receiver"), step.name,
+            shape=(self._x, self.LANE_Y + 200, 100, 140),
+        )
 
     # -- router -------------------------------------------------------
     def _add_router(self, step: Step, incoming_id: str) -> None:
@@ -314,7 +365,7 @@ class IFlowBuilder:
 
         gw_id = self._next_id("ExclusiveGateway")
         el = ET.Element(_q("bpmn2:exclusiveGateway"), {"id": gw_id, "name": step.name})
-        self._extension(el, step_builders.exclusive_gateway())
+        self._extension(el, step_builders.exclusive_gateway(step.config))
         self._place(gw_id, el, (self._x, self.LANE_Y + 10, 40, 40))
         self._connect(incoming_id, gw_id)
         gw_x = self._x
@@ -330,24 +381,55 @@ class IFlowBuilder:
 
             self._x = gw_x + self.STEP_DX
             self.LANE_Y = base_lane_y + i * 180
+            is_default = branch is default_branch
 
             last_id = gw_id
+            first_connected = False
+            send_step: Step | None = None
             for j, s in enumerate(branch_steps):
+                if s.type == "router":
+                    raise ValueError(
+                        f"router '{step.name}': branch '{branch.get('name', '?')}' step '{s.name}': "
+                        "nested router steps are not supported -- routing only goes one level deep"
+                    )
+                if s.type == "send":
+                    if j != len(branch_steps) - 1:
+                        raise ValueError(
+                            f"router '{step.name}': branch '{branch.get('name', '?')}': 'send' step "
+                            f"'{s.name}' must be last in its branch"
+                        )
+                    send_step = s
+                    break
                 node_id, node_el = self._build_activity_node(s)
                 self._place(node_id, node_el, self.shapes[node_id])
-                if j == 0:
-                    is_default = branch is default_branch
+                if not first_connected:
                     self._connect(
                         gw_id, node_id, name=branch.get("name"),
                         condition=None if is_default else branch.get("condition"),
                         is_default=is_default,
                     )
+                    first_connected = True
                 else:
                     self._connect(last_id, node_id)
                 self._x += self.STEP_DX
                 last_id = node_id
 
-            self._add_end_event(last_id, x=self._x, y=self.LANE_Y + 14)
+            if first_connected:
+                end_id = self._add_end_event(last_id, x=self._x, y=self.LANE_Y + 14)
+            else:
+                # the branch's only step is `send` -- the gateway connects
+                # straight to the end event, so THAT sequence flow is the
+                # one that must carry the branch's name/condition/default
+                end_id = self._add_end_event(
+                    gw_id, x=self._x, y=self.LANE_Y + 14, name=branch.get("name"),
+                    condition=None if is_default else branch.get("condition"),
+                    is_default=is_default,
+                )
+            if send_step is not None:
+                self._attach_receiver_to_end(
+                    end_id, send_step.config.get("receiver"), send_step.name,
+                    shape=(self._x + 120, self.LANE_Y - 20, 100, 140),
+                )
             max_x = max(max_x, self._x)
 
         self.LANE_Y = base_lane_y
@@ -400,24 +482,10 @@ class IFlowBuilder:
         self._connect(last_id, end_id)
 
         if send_step is not None:
-            receiver = send_step.config.get("receiver")
-            if not receiver or "adapter" not in receiver:
-                raise ValueError(f"step '{send_step.name}' (send): config.receiver.adapter is required")
-            rcfg = receiver.get("config", {}) or {}
-            system = self._unique_system(rcfg.get("system") or f"{receiver['adapter']}_{step.name}")
-            participant_id = self._next_id("Participant")
-            self.participants.append({
-                "id": participant_id, "type": "EndpointRecevier", "name": system,
-                "props": {"ifl:type": "EndpointRecevier"},
-            })
-            self.shapes[participant_id] = (self._x + 120, self.LANE_Y - 20, 100, 140)
-            mf_id = self._next_id("MessageFlow")
-            self.message_flows.append({
-                "id": mf_id, "source": end_id, "target": participant_id,
-                "name": receiver["adapter"],
-                "props": adapters.build_receiver(receiver["adapter"], rcfg,
-                                                 name=system, system=system),
-            })
+            self._attach_receiver_to_end(
+                end_id, send_step.config.get("receiver"), send_step.name,
+                shape=(self._x + 120, self.LANE_Y - 20, 100, 140),
+            )
 
         self._sf_container = None
         self._place(sub_id, sub_el, (300, self.LANE_Y - 60, self._x - 300 + 100, 180))

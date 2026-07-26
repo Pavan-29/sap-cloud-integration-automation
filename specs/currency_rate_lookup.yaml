@@ -1,0 +1,123 @@
+# Generated from this natural-language requirement (a medium-complexity
+# test task, chosen to exercise more of the pipeline than a single-step
+# flow: two Groovy mapping steps either side of a real outbound HTTP
+# call, plus error handling):
+#
+#   "Expose an HTTPS endpoint that accepts a JSON body naming a target
+#    currency, looks up the current USD exchange rate from a public,
+#    no-auth exchange-rate API, and returns a small JSON response with
+#    just the rate. If the lookup fails, return a JSON error instead of
+#    a raw exception."
+#
+# Run:  python -m cpi_automation.cli build  specs/currency_rate_lookup.yaml
+#       python -m cpi_automation.cli deploy specs/currency_rate_lookup.yaml --activate
+#
+# Only verified building blocks are used: HTTPS sender, mapping (Groovy),
+# request_reply against an HTTPS/HTTP receiver, exception_subprocess.
+# Unlike specs/example_order_sync.yaml -- whose request_reply target,
+# api.example-corp.com, is a placeholder -- this one calls a real, public
+# endpoint (open.er-api.com, no API key required), so a live invocation
+# exercises the actual outbound call and response parsing, not just a
+# successful deploy.
+
+id: CurrencyRateLookup
+name: Currency Exchange Rate Lookup
+description: >
+  Accepts a JSON body naming a target currency code, looks up the
+  current USD exchange rate from a public exchange-rate API, and
+  returns a small JSON response with the rate. Falls back to a JSON
+  error body (via the exception subprocess) if the lookup fails.
+
+package:
+  id: ClaudeCreation
+  name: Claude Creation
+
+sender:
+  adapter: HTTPS
+  config:
+    system: CurrencyRateSender
+    path: /currency-rate
+    auth: RoleBased
+    role: ESBMessaging.send
+
+steps:
+  - type: mapping
+    name: Parse Request
+    config:
+      groovy: |
+        import com.sap.gateway.ip.core.customdev.util.Message
+        import groovy.json.JsonSlurper
+
+        Message processData(Message message) {
+            def bodyText = (message.getBody(String) as String)?.trim()
+            def target = "EUR"
+            if (bodyText) {
+                try {
+                    def json = new JsonSlurper().parseText(bodyText)
+                    if (json?.target) {
+                        target = json.target.toString().toUpperCase()
+                    }
+                } catch (Exception ignored) {
+                    // malformed/absent body -- fall back to the default above
+                }
+            }
+            message.setProperty("TargetCurrency", target)
+            // GET request below ignores the body anyway; clearing it is just tidy
+            message.setBody("")
+            return message
+        }
+
+  - type: request_reply
+    name: Fetch Exchange Rates
+    config:
+      receiver:
+        adapter: HTTPS
+        config:
+          system: ExchangeRateAPI
+          address: https://open.er-api.com/v6/latest/USD
+          method: GET
+
+  - type: mapping
+    name: Build Response
+    config:
+      groovy: |
+        import com.sap.gateway.ip.core.customdev.util.Message
+        import groovy.json.JsonOutput
+        import groovy.json.JsonSlurper
+
+        Message processData(Message message) {
+            def target = message.getProperty("TargetCurrency") as String
+            def api = new JsonSlurper().parseText(message.getBody(String) as String)
+
+            def result
+            if (api?.result == "success" && api.rates?.containsKey(target)) {
+                result = [
+                    base   : api.base_code,
+                    target : target,
+                    rate   : api.rates[target],
+                    asOfUtc: api.time_last_update_utc,
+                ]
+            } else {
+                result = [error: "Unknown or unavailable target currency: ${target}".toString()]
+            }
+
+            message.setBody(JsonOutput.toJson(result))
+            message.setHeader("Content-Type", "application/json")
+            return message
+        }
+
+exception_subprocess:
+  - type: mapping
+    name: Build Error Response
+    config:
+      groovy: |
+        import com.sap.gateway.ip.core.customdev.util.Message
+        import groovy.json.JsonOutput
+
+        Message processData(Message message) {
+            def error = message.getProperty("CamelExceptionCaught")
+            def result = [error: "Currency rate lookup failed: ${error}".toString()]
+            message.setBody(JsonOutput.toJson(result))
+            message.setHeader("Content-Type", "application/json")
+            return message
+        }
