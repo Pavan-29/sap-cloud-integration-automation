@@ -191,6 +191,7 @@ the HTTPS endpoint registered and callable:
 - [specs/example_order_sync.yaml](specs/example_order_sync.yaml) -- HTTPS trigger, Groovy XML->JSON mapping, HTTPS request-reply, exception subprocess
 - [specs/example_router.yaml](specs/example_router.yaml) -- HTTPS trigger, conditional routing to two receivers
 - [specs/xml_to_json_conv.yaml](specs/xml_to_json_conv.yaml) -- HTTPS trigger, generic schema-agnostic XML->JSON conversion returned directly to the caller
+- [specs/currency_rate_lookup.yaml](specs/currency_rate_lookup.yaml) -- HTTPS trigger, Groovy request parsing, request-reply against a real public API (open.er-api.com, not a placeholder address), Groovy response transform, JSON exception subprocess
 
 Verified building blocks: HTTPS sender, HTTP(S) receiver, Content
 Modifier (headers/properties), Groovy script, Request-Reply, exclusive
